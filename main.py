@@ -1,4 +1,4 @@
-# main.py
+
 import time
 import json
 import random
@@ -7,27 +7,38 @@ import redis
 from backend.db import insert_log
 import numpy as np
 
-# Redis client
+# =========================
+# REDIS
+# =========================
 r = redis.Redis(host="localhost", port=6379, db=0, decode_responses=True)
 
-# Venue configuration
+# =========================
+# VENUE PROFILES
+# =========================
 VENUES = [
-    {"venue_id": "A101", "max_capacity": 120, "baseline": 20, "peak": 90},
-    {"venue_id": "A102", "max_capacity": 200, "baseline": 35, "peak": 150},
-    {"venue_id": "A103", "max_capacity": 300, "baseline": 50, "peak": 240},
-    {"venue_id": "A104", "max_capacity": 80,  "baseline": 10, "peak": 70},
-    {"venue_id": "A105", "max_capacity": 150, "baseline": 25, "peak": 110},
+    {"venue_id": "A101", "max_capacity": 120, "profile": "HOT"},
+    {"venue_id": "A102", "max_capacity": 200, "profile": "HOT"},
+    {"venue_id": "A103", "max_capacity": 300, "profile": "BUSY"},
+    {"venue_id": "A104", "max_capacity": 80,  "profile": "QUIET"},
+    {"venue_id": "A105", "max_capacity": 150, "profile": "QUIET"},
 ]
 
-def generate_count(baseline, peak):
-    phase = random.choice(["low", "mid", "peak"])
-    if phase == "low":
-        return int(np.random.normal(baseline, baseline * 0.2))
-    elif phase == "mid":
-        mid = (baseline + peak) / 2
-        return int(np.random.normal(mid, mid * 0.15))
-    return int(np.random.normal(peak, peak * 0.1))
+# =========================
+# INITIAL COUNTS
+# =========================
+current_counts = {}
+for v in VENUES:
+    cap = v["max_capacity"]
+    if v["profile"] == "HOT":
+        current_counts[v["venue_id"]] = int(cap * 0.85)
+    elif v["profile"] == "BUSY":
+        current_counts[v["venue_id"]] = int(cap * 0.65)
+    else:
+        current_counts[v["venue_id"]] = int(cap * 0.35)
 
+# =========================
+# STATUS LOGIC
+# =========================
 def determine_status(count, max_cap):
     if count >= max_cap:
         return "CRITICAL"
@@ -39,44 +50,89 @@ def choose_method(count):
     return "CSRNet" if count > 40 else "YOLOv8"
 
 def generate_confidence():
-    return round(random.uniform(0.70, 0.99), 2)
+    return round(random.uniform(0.85, 0.99), 2)
 
-print("Starting producer... Press CTRL+C to stop.")
+# =========================
+# MAIN LOOP
+# =========================
+print("Starting producer demo... CTRL+C to stop")
 
 while True:
     for v in VENUES:
-        venue_id = v["venue_id"]
-        max_cap = v["max_capacity"]
+        vid = v["venue_id"]
+        cap = v["max_capacity"]
+        profile = v["profile"]
 
-        count = max(0, generate_count(v["baseline"], v["peak"]))
-        status = determine_status(count, max_cap)
-        method = choose_method(count)
+        current = current_counts[vid]
+
+        # =========================
+        # CROWD DYNAMICS PER PROFILE
+        # =========================
+        if profile == "HOT":
+            inflow = random.randint(8, 16)
+            outflow = random.randint(0, 3)
+
+        elif profile == "BUSY":
+            inflow = random.randint(4, 8)
+            outflow = random.randint(2, 5)
+
+        else:  # QUIET
+            inflow = random.randint(1, 4)
+            outflow = random.randint(3, 7)
+
+        noise = np.random.normal(0, 0.8)
+
+        new_count = int(current + inflow - outflow + noise)
+
+        # =========================
+        # SATURATION EFFECT
+        # =========================
+        if new_count >= int(cap * 0.85):
+            new_count += random.choice([0, 1])
+        if new_count >= cap:
+            new_count -= random.choice([0, 1])
+
+        # =========================
+        # HARD BOUNDS
+        # =========================
+        if profile == "HOT":
+            new_count = max(int(cap * 0.85), min(new_count, int(cap * 1.1)))
+        elif profile == "BUSY":
+            new_count = max(int(cap * 0.65), min(new_count, int(cap * 0.9)))
+        else:
+            new_count = max(int(cap * 0.25), min(new_count, int(cap * 0.6)))
+
+        current_counts[vid] = new_count
+
+        status = determine_status(new_count, cap)
+        method = choose_method(new_count)
         confidence = generate_confidence()
 
         event_time = datetime.utcnow().isoformat()
 
         payload = {
-            "venue_id": venue_id,
+            "venue_id": vid,
             "event_time": event_time,
-            "count": count,
+            "count": new_count,
             "status": status,
-            "max_capacity": max_cap,
+            "max_capacity": cap,
             "method": method,
             "confidence": confidence
         }
 
-        r.set(f"venue:{venue_id}", json.dumps(payload))
+        r.set(f"venue:{vid}", json.dumps(payload))
 
         insert_log(
             event_time,
-            venue_id,
-            count,
+            vid,
+            new_count,
             status,
-            max_cap,
+            cap,
             method,
             confidence
         )
 
-        print(f"[{venue_id}] count={count} status={status} method={method}")
+        print(f"[{vid}] {profile} | count={new_count} | status={status}")
 
     time.sleep(2)
+
